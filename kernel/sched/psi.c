@@ -178,6 +178,8 @@ static struct psi_group psi_system = {
 };
 
 static void psi_avgs_work(struct work_struct *work);
+static void psi_poll_work(struct kthread_work *work);
+static enum hrtimer_restart psi_poll_timer_fn(struct hrtimer *timer);
 
 static void group_init(struct psi_group *group)
 {
@@ -199,6 +201,9 @@ static void group_init(struct psi_group *group)
 	memset(group->polling_total, 0, sizeof(group->polling_total));
 	group->polling_next_update = ULLONG_MAX;
 	group->polling_until = 0;
+	kthread_init_work(&group->poll_work, psi_poll_work);
+	hrtimer_init(&group->poll_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	group->poll_timer.function = psi_poll_timer_fn;
 	rcu_assign_pointer(group->poll_kworker, NULL);
 }
 
@@ -551,11 +556,10 @@ static u64 update_triggers(struct psi_group *group, u64 now)
 
 /*
  * Schedule polling if it's not already scheduled. It's safe to call even from
- * hotpath because even though kthread_queue_delayed_work takes worker->lock
- * spinlock that spinlock is never contended due to poll_scheduled atomic
- * preventing such competition.
+ * hotpath because psi_task_change() holds rq->lock and arming an hrtimer
+ * does not take rq->lock.
  */
-static void psi_schedule_poll_work(struct psi_group *group, unsigned long delay)
+static void psi_schedule_poll_work(struct psi_group *group, u64 delay_ns)
 {
 	struct kthread_worker *kworker;
 
@@ -568,27 +572,42 @@ static void psi_schedule_poll_work(struct psi_group *group, unsigned long delay)
 	kworker = rcu_dereference(group->poll_kworker);
 	/*
 	 * kworker might be NULL in case psi_trigger_destroy races with
-	 * psi_task_change (hotpath) which can't use locks
+	 * psi_task_change (hotpath) which can't use locks.
+	 * Always arm via hrtimer because psi_task_change() holds rq->lock.
 	 */
 	if (likely(kworker))
-		kthread_queue_delayed_work(kworker, &group->poll_work, delay);
+		hrtimer_start(&group->poll_timer, ns_to_ktime(delay_ns),
+			      HRTIMER_MODE_REL);
 	else
 		atomic_set(&group->poll_scheduled, 0);
 
 	rcu_read_unlock();
 }
 
+static enum hrtimer_restart psi_poll_timer_fn(struct hrtimer *timer)
+{
+	struct psi_group *group = container_of(timer, struct psi_group,
+					       poll_timer);
+	struct kthread_worker *kworker;
+
+	rcu_read_lock();
+	kworker = rcu_dereference(group->poll_kworker);
+	if (likely(kworker))
+		kthread_queue_work(kworker, &group->poll_work);
+	else
+		atomic_set(&group->poll_scheduled, 0);
+	rcu_read_unlock();
+
+	return HRTIMER_NORESTART;
+}
+
 static void psi_poll_work(struct kthread_work *work)
 {
-	struct kthread_delayed_work *dwork;
 	struct psi_group *group;
 	u32 changed_states;
 	u64 now;
 
-	dwork = container_of(work, struct kthread_delayed_work, work);
-	group = container_of(dwork, struct psi_group, poll_work);
-
-	atomic_set(&group->poll_scheduled, 0);
+	group = container_of(work, struct psi_group, poll_work);
 
 	mutex_lock(&group->trigger_lock);
 
@@ -612,14 +631,22 @@ static void psi_poll_work(struct kthread_work *work)
 
 	if (now > group->polling_until) {
 		group->polling_next_update = ULLONG_MAX;
+		atomic_set(&group->poll_scheduled, 0);
 		goto out;
 	}
 
 	if (now >= group->polling_next_update)
 		group->polling_next_update = update_triggers(group, now);
 
-	psi_schedule_poll_work(group,
-		nsecs_to_jiffies(group->polling_next_update - now) + 1);
+	if (rcu_dereference_protected(group->poll_kworker,
+				      lockdep_is_held(&group->trigger_lock))) {
+		u64 delay = group->polling_next_update > now ?
+			    group->polling_next_update - now : 1;
+		hrtimer_start(&group->poll_timer, ns_to_ktime(delay),
+			      HRTIMER_MODE_REL);
+	} else {
+		atomic_set(&group->poll_scheduled, 0);
+	}
 
 out:
 	mutex_unlock(&group->trigger_lock);
@@ -1064,7 +1091,7 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group,
 			return ERR_CAST(kworker);
 		}
 		sched_setscheduler_nocheck(kworker->task, SCHED_FIFO, &param);
-		kthread_init_delayed_work(&group->poll_work,
+		kthread_init_work(&group->poll_work,
 				psi_poll_work);
 		rcu_assign_pointer(group->poll_kworker, kworker);
 	}
@@ -1143,7 +1170,9 @@ void psi_trigger_destroy(struct psi_trigger *t)
 		 * But it might have been already scheduled before
 		 * that - deschedule it cleanly before destroying it.
 		 */
-		kthread_cancel_delayed_work_sync(&group->poll_work);
+		hrtimer_cancel(&group->poll_timer);
+		kthread_flush_work(&group->poll_work);
+		hrtimer_cancel(&group->poll_timer);
 		atomic_set(&group->poll_scheduled, 0);
 
 		kthread_destroy_worker(kworker_to_destroy);

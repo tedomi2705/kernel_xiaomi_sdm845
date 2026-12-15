@@ -1,6 +1,7 @@
 #ifndef _LINUX_PSI_TYPES_H
 #define _LINUX_PSI_TYPES_H
 
+#include <linux/hrtimer.h>
 #include <linux/kthread.h>
 #include <linux/seqlock.h>
 #include <linux/types.h>
@@ -144,7 +145,8 @@ struct psi_group {
 	/* Monitor work control */
 	atomic_t poll_scheduled;
 	struct kthread_worker __rcu *poll_kworker;
-	struct kthread_delayed_work poll_work;
+	struct kthread_work poll_work;
+	struct hrtimer poll_timer;
 
 	/* Protects data used by the monitor */
 	struct mutex trigger_lock;
