@@ -41,6 +41,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/syscalls.h>
 #include <linux/pid.h>
+#include <linux/sched/prio.h>
 
 #include <asm/tlb.h>
 #include "internal.h"
@@ -562,7 +563,7 @@ unlock_oom:
 	return ret;
 }
 
-#define MAX_OOM_REAP_RETRIES 10
+#define MAX_OOM_REAP_RETRIES 20
 static void oom_reap_task(struct task_struct *tsk)
 {
 	int attempts = 0;
@@ -570,7 +571,7 @@ static void oom_reap_task(struct task_struct *tsk)
 
 	/* Retry the down_read_trylock(mmap_sem) a few times */
 	while (attempts++ < MAX_OOM_REAP_RETRIES && !__oom_reap_task_mm(tsk, mm))
-		schedule_timeout_idle(HZ/10);
+		schedule_timeout_idle(msecs_to_jiffies(10));
 
 	if (attempts <= MAX_OOM_REAP_RETRIES)
 		goto done;
@@ -647,6 +648,8 @@ static int __init oom_init(void)
 		pr_err("Unable to start OOM reaper %ld. Continuing regardless\n",
 				PTR_ERR(oom_reaper_th));
 		oom_reaper_th = NULL;
+	} else {
+		set_user_nice(oom_reaper_th, MIN_NICE);
 	}
 	return 0;
 }
