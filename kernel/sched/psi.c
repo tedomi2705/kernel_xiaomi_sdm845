@@ -304,7 +304,7 @@ static void collect_percpu_times(struct psi_group *group,
 				 u32 *pchanged_states)
 {
 	u64 deltas[NR_PSI_STATES - 1] = { 0, };
-	unsigned long nonidle_total = 0;
+	u64 nonidle_total = 0;
 	u32 changed_states = 0;
 	int cpu;
 	int s;
@@ -326,7 +326,8 @@ static void collect_percpu_times(struct psi_group *group,
 				&cpu_changed_states);
 		changed_states |= cpu_changed_states;
 
-		nonidle = nsecs_to_jiffies(times[PSI_NONIDLE]);
+		nonidle = times[PSI_NONIDLE] ?
+			max_t(u32, times[PSI_NONIDLE] >> 10, 1U) : 0;
 		nonidle_total += nonidle;
 
 		for (s = 0; s < PSI_NONIDLE; s++)
@@ -348,7 +349,8 @@ static void collect_percpu_times(struct psi_group *group,
 	/* total= */
 	for (s = 0; s < NR_PSI_STATES - 1; s++)
 		group->total[aggregator][s] +=
-				div_u64(deltas[s], max(nonidle_total, 1UL));
+				div64_u64(deltas[s],
+					  max_t(u64, nonidle_total, 1));
 
 	if (pchanged_states)
 		*pchanged_states = changed_states;
