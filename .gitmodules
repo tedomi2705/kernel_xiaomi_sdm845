@@ -1,0 +1,4 @@
+[submodule "KernelSU-Next"]
+	path = KernelSU-Next
+	url = https://github.com/tedomi2705/KernelSU-Next
+	branch = legacy
