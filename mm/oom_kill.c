@@ -39,6 +39,8 @@
 #include <linux/init.h>
 #include <linux/show_mem_notifier.h>
 #include <linux/mmu_notifier.h>
+#include <linux/syscalls.h>
+#include <linux/pid.h>
 
 #include <asm/tlb.h>
 #include "internal.h"
@@ -460,10 +462,39 @@ static DECLARE_WAIT_QUEUE_HEAD(oom_reaper_wait);
 static struct task_struct *oom_reaper_list;
 static DEFINE_SPINLOCK(oom_reaper_lock);
 
-static bool __oom_reap_task_mm(struct task_struct *tsk, struct mm_struct *mm)
+static void oom_reap_vmas(struct mm_struct *mm)
 {
 	struct mmu_gather tlb;
 	struct vm_area_struct *vma;
+
+	/*
+	 * Tell all users of get_user/copy_from_user etc... that the content
+	 * is no longer stable. No barriers really needed because unmapping
+	 * should imply barriers already and the reader would hit a page fault
+	 * if it stumbled over a reaped memory.
+	 */
+	set_bit(MMF_UNSTABLE, &mm->flags);
+
+	for (vma = mm->mmap; vma; vma = vma->vm_next) {
+		if (!can_madv_dontneed_vma(vma))
+			continue;
+
+		/*
+		 * Only anonymous pages have a good chance to be dropped
+		 * without additional steps which we cannot afford as we
+		 * are OOM already.
+		 */
+		if (vma_is_anonymous(vma) || !(vma->vm_flags & VM_SHARED)) {
+			tlb_gather_mmu(&tlb, mm, vma->vm_start, vma->vm_end);
+			unmap_page_range(&tlb, vma, vma->vm_start, vma->vm_end,
+					 NULL);
+			tlb_finish_mmu(&tlb, vma->vm_start, vma->vm_end);
+		}
+	}
+}
+
+static bool __oom_reap_task_mm(struct task_struct *tsk, struct mm_struct *mm)
+{
 	bool ret = true;
 
 	/*
@@ -517,35 +548,7 @@ static bool __oom_reap_task_mm(struct task_struct *tsk, struct mm_struct *mm)
 
 	trace_start_task_reaping(tsk->pid);
 
-	/*
-	 * Tell all users of get_user/copy_from_user etc... that the content
-	 * is no longer stable. No barriers really needed because unmapping
-	 * should imply barriers already and the reader would hit a page fault
-	 * if it stumbled over a reaped memory.
-	 */
-	set_bit(MMF_UNSTABLE, &mm->flags);
-
-	for (vma = mm->mmap ; vma; vma = vma->vm_next) {
-		if (!can_madv_dontneed_vma(vma))
-			continue;
-
-		/*
-		 * Only anonymous pages have a good chance to be dropped
-		 * without additional steps which we cannot afford as we
-		 * are OOM already.
-		 *
-		 * We do not even care about fs backed pages because all
-		 * which are reclaimable have already been reclaimed and
-		 * we do not want to block exit_mmap by keeping mm ref
-		 * count elevated without a good reason.
-		 */
-		if (vma_is_anonymous(vma) || !(vma->vm_flags & VM_SHARED)) {
-			tlb_gather_mmu(&tlb, mm, vma->vm_start, vma->vm_end);
-			unmap_page_range(&tlb, vma, vma->vm_start, vma->vm_end,
-					 NULL);
-			tlb_finish_mmu(&tlb, vma->vm_start, vma->vm_end);
-		}
-	}
+	oom_reap_vmas(mm);
 	pr_info("oom_reaper: reaped process %d (%s), now anon-rss:%lukB, file-rss:%lukB, shmem-rss:%lukB\n",
 			task_pid_nr(tsk), tsk->comm,
 			K(get_mm_counter(mm, MM_ANONPAGES)),
@@ -1122,3 +1125,90 @@ void add_to_oom_reaper(struct task_struct *p)
 	task_unlock(p);
 	put_task_struct(p);
 }
+
+#ifdef CONFIG_MMU
+#define PROCESS_MRELEASE_RETRIES 5
+
+SYSCALL_DEFINE2(process_mrelease, int, pidfd, unsigned int, flags)
+{
+	struct mm_struct *mm = NULL;
+	struct task_struct *task;
+	struct task_struct *p;
+	bool reap = false;
+	struct pid *pid;
+	long ret = 0;
+	int attempts = 0;
+
+	if (flags)
+		return -EINVAL;
+
+	pid = pidfd_get_pid(pidfd, NULL);
+	if (IS_ERR(pid))
+		return PTR_ERR(pid);
+
+	task = get_pid_task(pid, PIDTYPE_PID);
+	if (!task) {
+		ret = -ESRCH;
+		goto put_pid;
+	}
+
+	/*
+	 * Make sure to choose a thread which still has a reference to mm
+	 * during the group exit.
+	 */
+	p = find_lock_task_mm(task);
+	if (!p) {
+		ret = -ESRCH;
+		goto put_task;
+	}
+
+	mm = p->mm;
+	if (test_bit(MMF_OOM_SKIP, &mm->flags)) {
+		task_unlock(p);
+		goto put_task;
+	}
+
+	if (!task_will_free_mem(p)) {
+		task_unlock(p);
+		ret = -EINVAL;
+		goto put_task;
+	}
+
+	if (mmget_not_zero(mm))
+		reap = true;
+	task_unlock(p);
+
+	if (!reap)
+		goto put_task;
+
+	while (!down_read_trylock(&mm->mmap_sem)) {
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto drop_mm;
+		}
+		if (++attempts >= PROCESS_MRELEASE_RETRIES) {
+			ret = -EAGAIN;
+			goto drop_mm;
+		}
+		schedule_timeout_killable(1);
+	}
+
+	if (!test_bit(MMF_OOM_SKIP, &mm->flags)) {
+		if (mm_has_notifiers(mm)) {
+			ret = -EAGAIN;
+		} else {
+			oom_reap_vmas(mm);
+			set_bit(MMF_OOM_SKIP, &mm->flags);
+		}
+	}
+	up_read(&mm->mmap_sem);
+
+drop_mm:
+	mmput_async(mm);
+put_task:
+	put_task_struct(task);
+put_pid:
+	put_pid(pid);
+	return ret;
+}
+#endif /* CONFIG_MMU */

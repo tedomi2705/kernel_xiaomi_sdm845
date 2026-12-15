@@ -413,3 +413,4 @@
 396	common	pkey_free		sys_pkey_free
 424	common	pidfd_send_signal	sys_pidfd_send_signal
 434	common	pidfd_open		sys_pidfd_open
+448	common	process_mrelease	sys_process_mrelease
